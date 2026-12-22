@@ -18,7 +18,7 @@ struct LiveNodeProbe: INodeProber {
     init(configuration: EndpointConfiguration, transport: any IHttpTransport = URLSessionTransport()) {
         self.init(
             transport: transport,
-            requestTimeout: configuration.requestTimeout,
+            requestTimeout: configuration.policy.probeTimeout ?? configuration.requestTimeout,
             clientId: configuration.clientId
         )
     }

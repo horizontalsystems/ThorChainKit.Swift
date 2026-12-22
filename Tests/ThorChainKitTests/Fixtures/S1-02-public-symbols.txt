@@ -58,7 +58,7 @@ swift.init	Denom.init(rawValue:)	init(rawValue: String) throws
 swift.init	DerivationPath.init(_:)	init(_ raw: String) throws
 swift.init	EndpointConfiguration.init(families:clientId:requestTimeout:policy:)	init(families: [EndpointFamilyDescriptor], clientId: String? = nil, requestTimeout: TimeInterval = 15, policy: EndpointPolicy = .default) throws
 swift.init	EndpointFamilyDescriptor.init(id:cosmosRestURL:cometBftURL:)	init(id: String, cosmosRestURL: URL, cometBftURL: URL) throws
-swift.init	EndpointPolicy.init(maximumHeightLag:identityRevalidationInterval:retryableStatusCodes:maximumAttempts:maximumBalancePageCount:)	init(maximumHeightLag: Int64 = 5, identityRevalidationInterval: TimeInterval = 300, retryableStatusCodes: Set<Int> = [408, 429, 502, 503, 504], maximumAttempts: Int? = nil, maximumBalancePageCount: Int = 100) throws
+swift.init	EndpointPolicy.init(maximumHeightLag:identityRevalidationInterval:retryableStatusCodes:maximumAttempts:maximumBalancePageCount:crossFamilyFailover:probeTimeout:)	init(maximumHeightLag: Int64 = 5, identityRevalidationInterval: TimeInterval = 300, retryableStatusCodes: Set<Int> = [408, 429, 502, 503, 504], maximumAttempts: Int? = nil, maximumBalancePageCount: Int = 100, crossFamilyFailover: Bool = false, probeTimeout: TimeInterval? = nil) throws
 swift.init	Network.Environment.init(rawValue:)	init?(rawValue: String)
 swift.method	AddressCodec.decode(_:network:)	func decode(_ string: String, network: Network) throws -> Address
 swift.method	AddressCodec.encode(payload:network:)	func encode(payload: Data, network: Network) throws -> Address

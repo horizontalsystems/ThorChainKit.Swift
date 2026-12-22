@@ -75,6 +75,8 @@ final class PublicApiTests: XCTestCase {
         XCTAssertEqual(EndpointPolicy.default.retryableStatusCodes, [408, 429, 502, 503, 504])
         XCTAssertNil(EndpointPolicy.default.maximumAttempts)
         XCTAssertEqual(EndpointPolicy.default.maximumBalancePageCount, 100)
+        XCTAssertFalse(EndpointPolicy.default.crossFamilyFailover)
+        XCTAssertNil(EndpointPolicy.default.probeTimeout)
     }
 
     func testEndpointConfigurationRejectsInvalidValues() throws {
@@ -150,6 +152,14 @@ final class PublicApiTests: XCTestCase {
         assertEndpointError(.invalidPolicyField("maximumAttempts")) {
             try EndpointPolicy(maximumAttempts: 0)
         }
+        for timeout in [0, -1, .infinity, .nan] {
+            assertEndpointError(.invalidPolicyField("probeTimeout")) {
+                try EndpointPolicy(probeTimeout: timeout)
+            }
+        }
+        let failover = try EndpointPolicy(crossFamilyFailover: true, probeTimeout: 8)
+        XCTAssertTrue(failover.crossFamilyFailover)
+        XCTAssertEqual(failover.probeTimeout, 8)
         let excessiveAttempts = try EndpointPolicy(maximumAttempts: 3)
         assertEndpointError(.invalidPolicyField("maximumAttempts")) {
             try EndpointConfiguration(families: [first, second], policy: excessiveAttempts)

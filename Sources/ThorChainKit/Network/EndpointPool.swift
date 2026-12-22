@@ -11,6 +11,9 @@ actor EndpointPool {
     private var cacheDate: EndpointInstant?
     private var health = [String: EndpointHealth]()
     private var identityLock: ProviderError?
+    // Failover mode only: families whose chain identity failed, kept out of every later
+    // evaluation until `reset()`, the same lifetime `identityLock` has.
+    private var identityFailedFamilies = [String: IdentityCandidate]()
     private var sharedProbe: SharedProbe?
     private var waiters = [UUID: Waiter]()
     private var waiterCountObservers = [(Int, CheckedContinuation<Void, Never>)]()
@@ -120,6 +123,7 @@ actor EndpointPool {
         cacheDate = nil
         health.removeAll()
         identityLock = nil
+        identityFailedFamilies.removeAll()
         let pending = waiters.values
         waiters.removeAll()
         notifyWaiterCountObservers()
@@ -153,19 +157,24 @@ actor EndpointPool {
         let token = UUID()
         let currentGeneration = generation
         let families = configuration.families
+        // Failover mode only (the set is empty otherwise): a family that already failed
+        // identity stays out until `reset()`, so it is not probed again. Its slot keeps an
+        // empty outcome list, which leaves every other family at its configured index;
+        // `evaluate` still counts it as failed through `identityFailedFamilies`.
+        let skippedFamilyIds = Set(identityFailedFamilies.keys)
         let probe = probe
         let task = Task {
             await withTaskGroup(of: (Int, [IndexedProbeOutcome]).self) { group in
-                for (index, family) in families.enumerated() {
+                for (index, family) in families.enumerated() where !skippedFamilyIds.contains(family.id) {
                     group.addTask {
                         (index, await probe.probe(index: index, family: family))
                     }
                 }
-                var collected = [(Int, [IndexedProbeOutcome])]()
-                for await result in group {
-                    collected.append(result)
+                var collected = [[IndexedProbeOutcome]](repeating: [], count: families.count)
+                for await (index, outcomes) in group {
+                    collected[index] = outcomes
                 }
-                return collected.sorted { $0.0 < $1.0 }.map(\.1)
+                return collected
             }
         }
         sharedProbe = SharedProbe(generation: currentGeneration, token: token, task: task)
@@ -199,9 +208,12 @@ actor EndpointPool {
             locked.append((id, waiter))
         }
         let cancelledIDs = Set(ordered.map(\.key)).subtracting(locked.map(\.0))
-        let evaluation = evaluate(outcomes)
+        let (evaluation, newIdentityFailures) = evaluate(outcomes)
 
         if !locked.isEmpty {
+            for candidate in newIdentityFailures {
+                identityFailedFamilies[candidate.familyId] = candidate
+            }
             if case let .failure(error) = evaluation, error.isIdentityFailure {
                 identityLock = error
             }
@@ -242,14 +254,31 @@ actor EndpointPool {
         }
     }
 
-    private func evaluate(_ allOutcomes: [[IndexedProbeOutcome]]) -> ProbeEvaluation {
-        if let identityError = identityError(in: allOutcomes) {
-            return .failure(identityError)
+    private func evaluate(
+        _ allOutcomes: [[IndexedProbeOutcome]]
+    ) -> (ProbeEvaluation, newIdentityFailures: [IdentityCandidate]) {
+        let failover = configuration.policy.crossFamilyFailover
+        let candidates = identityCandidates(in: allOutcomes)
+        var identityFailed = [String: IdentityCandidate]()
+        if failover {
+            // A family that fails identity is dropped on its own and the pool goes on with
+            // the others; the pool is locked only when no configured family is left.
+            identityFailed = identityFailedFamilies
+            for candidate in candidates where identityFailed[candidate.familyId] == nil {
+                identityFailed[candidate.familyId] = candidate
+            }
+            if configuration.families.allSatisfy({ identityFailed[$0.id] != nil }),
+               let error = identityError(Array(identityFailed.values))
+            {
+                return (.failure(error), candidates)
+            }
+        } else if let identityError = identityError(candidates) {
+            return (.failure(identityError), [])
         }
 
         var verified = [VerifiedFamily]()
         var issues = [FamilyIssue]()
-        for (index, family) in configuration.families.enumerated() {
+        for (index, family) in configuration.families.enumerated() where identityFailed[family.id] == nil {
             let outcomes = index < allOutcomes.count ? allOutcomes[index] : []
             guard hasExactShape(outcomes, familyIndex: index, family: family) else {
                 issues.append(.invalid(family.id, .cosmosRest, .httpEnvelope))
@@ -286,26 +315,48 @@ actor EndpointPool {
             ))
         }
 
-        if let best = verified.map(\.cometHeight).max() {
+        let lag = configuration.policy.maximumHeightLag
+        if failover {
+            // Failover mode picks by configuration order, so a reported height must not let a
+            // family push the others out unless a strict majority of families agrees on it.
+            // With a majority reference, families above it are not trusted and families more
+            // than the lag below it are stale; both leave the same way, and the kept families
+            // are at most the lag apart. Without a majority nobody is dropped for height and
+            // the configuration order alone decides.
+            if let reference = Self.majorityHeightReference(verified.map(\.cometHeight), lag: lag) {
+                verified = verified.filter {
+                    if $0.cometHeight > reference || reference - $0.cometHeight > lag {
+                        issues.append(.stale($0.cometHeight, reference))
+                        return false
+                    }
+                    return true
+                }
+            }
+        } else if let best = verified.map(\.cometHeight).max() {
             verified = verified.filter {
-                let lag = best - $0.cometHeight
-                if lag > configuration.policy.maximumHeightLag {
+                if best - $0.cometHeight > lag {
                     issues.append(.stale($0.cometHeight, best))
                     return false
                 }
                 return true
             }
         }
-        return .success(verified, fallback: fallbackError(issues))
+        return (.success(verified, fallback: fallbackError(issues)), failover ? candidates : [])
     }
 
-    private func identityError(in allOutcomes: [[IndexedProbeOutcome]]) -> ProviderError? {
-        var candidates: [(
-            familyIndex: Int,
-            familyId: String,
-            observation: IdentityObservation,
-            code: IdentityFailureCode
-        )] = []
+    // The highest verified height r that a strict majority of the verified families supports,
+    // where a family supports r when its height h satisfies `r - lag <= h <= r`. A majority
+    // needs at least two families and more than half of them; nil when no height has one.
+    // Internal, not private, only so the tests can check it directly.
+    static func majorityHeightReference(_ heights: [Int64], lag: Int64) -> Int64? {
+        heights.filter { reference in
+            let support = heights.filter { $0 <= reference && reference - $0 <= lag }.count
+            return support >= 2 && support * 2 > heights.count
+        }.max()
+    }
+
+    private func identityCandidates(in allOutcomes: [[IndexedProbeOutcome]]) -> [IdentityCandidate] {
+        var candidates = [IdentityCandidate]()
 
         for (familyIndex, outcomes) in allOutcomes.enumerated() {
             guard familyIndex < configuration.families.count else { continue }
@@ -316,12 +367,15 @@ actor EndpointPool {
                 }
             let identities = Set(observations.map(\.chainId))
             if identities.count > 1, let first = observations.first {
-                candidates.append((familyIndex, family.id, first, .mixed))
+                candidates.append(IdentityCandidate(familyIndex: familyIndex, familyId: family.id, observation: first, code: .mixed))
             } else if let foreign = observations.first(where: { $0.chainId != network.expectedChainId }) {
-                candidates.append((familyIndex, family.id, foreign, .foreign))
+                candidates.append(IdentityCandidate(familyIndex: familyIndex, familyId: family.id, observation: foreign, code: .foreign))
             }
         }
+        return candidates
+    }
 
+    private func identityError(_ candidates: [IdentityCandidate]) -> ProviderError? {
         guard let candidate = candidates.sorted(by: {
             if $0.code != $1.code {
                 return $0.code == .mixed
@@ -440,10 +494,17 @@ actor EndpointPool {
             guard let unavailable = health[family.family.id]?.retryNotBefore else { return true }
             return unavailable <= now
         }
-        guard let selected = candidates.max(by: {
-            if $0.cometHeight == $1.cometHeight { return $0.originalIndex > $1.originalIndex }
-            return $0.cometHeight < $1.cometHeight
-        }) else {
+        // In failover mode the configuration order wins: the host lists its most reliable
+        // family first, and the family in use stays the same between probes. When a strict
+        // majority set the height reference, every family left is within the lag below it;
+        // without a majority the heights are not checked against each other at all.
+        let chosen = configuration.policy.crossFamilyFailover
+            ? candidates.min(by: { $0.originalIndex < $1.originalIndex })
+            : candidates.max(by: {
+                if $0.cometHeight == $1.cometHeight { return $0.originalIndex > $1.originalIndex }
+                return $0.cometHeight < $1.cometHeight
+            })
+        guard let selected = chosen else {
             let hasUnexcluded = families.contains { !excluding.contains($0.family.id) }
             throw hasUnexcluded ? ProviderError.temporarilyUnavailable : fallback
         }
@@ -487,6 +548,13 @@ private struct IdentityObservation {
     let chainId: String
     let role: EndpointRole
     let request: ProbeRequestKind
+}
+
+private struct IdentityCandidate {
+    let familyIndex: Int
+    let familyId: String
+    let observation: IdentityObservation
+    let code: IdentityFailureCode
 }
 
 private enum FamilyIssue {

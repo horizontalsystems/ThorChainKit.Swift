@@ -23,6 +23,306 @@ final class EndpointPoolTests: XCTestCase {
         XCTAssertEqual(lease.cometReferenceHeight, 110)
     }
 
+    func testFailoverPolicySelectsConfigurationOrderAmongVerifiedFamilies() async throws {
+        let families = try [family("first"), family("second"), family("third")]
+        let probe = CountingProbe { index, family in
+            let heights: [(Int64, Int64)] = [(100, 105), (108, 110), (109, 110)]
+            return healthy(index: index, family: family, heights: heights[index])
+        }
+        let pool = try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(
+                families: families,
+                policy: EndpointPolicy(crossFamilyFailover: true)
+            ),
+            probe: probe,
+            clock: TestEndpointClock()
+        )
+
+        let lease = try await pool.lease(excludingFamilyIds: [])
+        XCTAssertEqual(lease.family.id, "first")
+        XCTAssertEqual(lease.cometReferenceHeight, 105)
+
+        let next = try await pool.lease(excludingFamilyIds: ["first"])
+        XCTAssertEqual(next.family.id, "second")
+    }
+
+    func testFailoverPolicyLeavesOutFamilyReportingHeightFarAboveTheRest() async throws {
+        let families = try [family("inflated"), family("first"), family("second"), family("third")]
+        let heights: [(Int64, Int64)] = [(10000, 10000), (100, 100), (101, 102), (102, 102)]
+        let probe = CountingProbe { index, family in
+            healthy(index: index, family: family, heights: heights[index])
+        }
+        let pool = try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(
+                families: families,
+                policy: EndpointPolicy(crossFamilyFailover: true)
+            ),
+            probe: probe,
+            clock: TestEndpointClock()
+        )
+
+        let lease = try await pool.lease(excludingFamilyIds: [])
+        XCTAssertEqual(lease.family.id, "first")
+        XCTAssertEqual(lease.cometReferenceHeight, 100)
+
+        // The inflated family is left out the way a lagging one is.
+        do {
+            _ = try await pool.freshLease(excludingFamilyIds: ["first", "second", "third"])
+            XCTFail("the inflated family must not be leased")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error, .staleEndpoint(height: 10000, bestKnown: 102))
+        }
+    }
+
+    func testMajorityHeightReferenceNeedsStrictMajorityAndPicksHighestSupportedHeight() {
+        let cases: [([Int64], Int64?)] = [
+            ([100, 99, 98, 90], 100),
+            ([10000, 100, 100, 99], 100),
+            ([10000, 10000, 100, 100], nil),
+            ([100, 96, 92], 100),
+            ([10000, 100], nil),
+            ([100, 98], 100),
+            ([100], nil),
+            ([], nil),
+        ]
+        for (heights, expected) in cases {
+            XCTAssertEqual(EndpointPool.majorityHeightReference(heights, lag: 5), expected, "\(heights)")
+        }
+    }
+
+    func testFailoverPolicyDropsNobodyForHeightWithoutAStrictMajority() async throws {
+        // A 2-2 split and two families with one inflated: no height has a strict majority,
+        // so every family stays a candidate and the configuration order alone decides.
+        let scenarios: [([String], [Int64], [String])] = [
+            (["first", "inflated", "second", "inflated-too"], [100, 10000, 100, 10000], ["first", "inflated", "second", "inflated-too"]),
+            (["honest", "inflated"], [100, 10000], ["honest", "inflated"]),
+            (["inflated", "honest"], [10000, 100], ["inflated", "honest"]),
+        ]
+        for (ids, heights, expectedOrder) in scenarios {
+            let pool = try failoverPool(ids: ids, cometHeights: heights)
+            var excluded = Set<String>()
+            for expected in expectedOrder {
+                let lease = try await pool.lease(excludingFamilyIds: excluded)
+                XCTAssertEqual(lease.family.id, expected, "\(ids)")
+                excluded.insert(expected)
+            }
+        }
+    }
+
+    func testFailoverPolicyKeepsOnlyFamiliesWithinLagBelowMajorityReference() async throws {
+        let pool = try failoverPool(ids: ["first", "second", "third"], cometHeights: [100, 96, 92])
+
+        let lease = try await pool.lease(excludingFamilyIds: [])
+        XCTAssertEqual(lease.family.id, "first")
+        let second = try await pool.lease(excludingFamilyIds: ["first"])
+        XCTAssertEqual(second.family.id, "second")
+        do {
+            _ = try await pool.freshLease(excludingFamilyIds: ["first", "second"])
+            XCTFail("a family more than the lag below the reference must not be leased")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error, .staleEndpoint(height: 92, bestKnown: 100))
+        }
+    }
+
+    func testFailoverPolicyKeepsConfigurationOrderWhenHeightsAreWithinLag() async throws {
+        let families = try [family("first"), family("second"), family("third"), family("fourth")]
+        let heights: [(Int64, Int64)] = [(100, 100), (103, 103), (104, 105), (102, 102)]
+        let probe = CountingProbe { index, family in
+            healthy(index: index, family: family, heights: heights[index])
+        }
+        let pool = try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(
+                families: families,
+                policy: EndpointPolicy(crossFamilyFailover: true)
+            ),
+            probe: probe,
+            clock: TestEndpointClock()
+        )
+
+        for (excluded, expected) in [([String](), "first"), (["first"], "second"), (["first", "second"], "third"), (["first", "second", "third"], "fourth")] {
+            let lease = try await pool.lease(excludingFamilyIds: Set(excluded))
+            XCTAssertEqual(lease.family.id, expected)
+        }
+    }
+
+    func testDefaultPolicyStillSelectsHighestFamilyWhenOneReportsHeightFarAboveTheRest() async throws {
+        let families = try [family("inflated"), family("first"), family("second"), family("third")]
+        let heights: [(Int64, Int64)] = [(10000, 10000), (100, 100), (101, 102), (102, 102)]
+        let probe = CountingProbe { index, family in
+            healthy(index: index, family: family, heights: heights[index])
+        }
+        let pool = try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(families: families),
+            probe: probe,
+            clock: TestEndpointClock()
+        )
+
+        let lease = try await pool.lease(excludingFamilyIds: [])
+        XCTAssertEqual(lease.family.id, "inflated")
+        XCTAssertEqual(lease.cometReferenceHeight, 10000)
+
+        do {
+            _ = try await pool.freshLease(excludingFamilyIds: ["inflated"])
+            XCTFail("the families below the highest must stay out as stale")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error, .staleEndpoint(height: 100, bestKnown: 10000))
+        }
+    }
+
+    func testFailoverPolicyDropsFamilyFailingIdentityAndLocksOnlyWhenNoneIsLeft() async throws {
+        let families = try [family("foreign"), family("healthy"), family("other")]
+        let foreignProbe = CountingProbe { index, family in
+            if family.id == "foreign" {
+                return outcomes(
+                    index: index,
+                    family: family,
+                    node: .success(.init(chainId: "foreign-secret-chain")),
+                    block: .success(.init(chainId: "foreign-secret-chain", latestHeight: 100)),
+                    comet: .success(.init(chainId: "foreign-secret-chain", latestHeight: 100, catchingUp: false))
+                )
+            }
+            return healthy(index: index, family: family, heights: (100, 100))
+        }
+        let pool = try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(
+                families: families,
+                policy: EndpointPolicy(crossFamilyFailover: true)
+            ),
+            probe: foreignProbe,
+            clock: TestEndpointClock()
+        )
+
+        let lease = try await pool.lease(excludingFamilyIds: [])
+        XCTAssertEqual(lease.family.id, "healthy")
+        XCTAssertEqual(lease.verifiedChainId, "thorchain-1")
+        let sibling = try await pool.lease(excludingFamilyIds: ["healthy"])
+        XCTAssertEqual(sibling.family.id, "other")
+        let refreshed = try await pool.freshLease(excludingFamilyIds: [])
+        XCTAssertEqual(refreshed.family.id, "healthy")
+        let onlyForeign = await leaseError(pool, excluding: ["healthy", "other"])
+        XCTAssertEqual(onlyForeign, .noEligibleFamily)
+        do {
+            _ = try await pool.freshLease(familyID: "foreign")
+            XCTFail("a family that failed identity must never be leased")
+        } catch let error as ProviderError {
+            XCTAssertEqual(error, .noEligibleFamily)
+        }
+
+        let allForeign = try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(
+                families: [family("foreign"), family("foreign-too")],
+                policy: EndpointPolicy(crossFamilyFailover: true)
+            ),
+            probe: CountingProbe { index, family in
+                outcomes(
+                    index: index,
+                    family: family,
+                    node: .success(.init(chainId: "foreign-secret-chain")),
+                    block: .success(.init(chainId: "foreign-secret-chain", latestHeight: 100)),
+                    comet: .success(.init(chainId: "foreign-secret-chain", latestHeight: 100, catchingUp: false))
+                )
+            },
+            clock: TestEndpointClock()
+        )
+        let expected = ProviderError.identityFailure(
+            expected: "thorchain-1",
+            familyId: "foreign",
+            role: .cosmosRest,
+            request: .cosmosNodeInfo,
+            code: .foreign
+        )
+        let firstError = await leaseError(allForeign)
+        XCTAssertEqual(firstError, expected)
+        let secondError = await leaseError(allForeign)
+        XCTAssertEqual(secondError, expected)
+
+        // With one family out for identity and the other in a brief outage, the outage is
+        // the reason reported, not the identity failure, and the pool is not locked.
+        let foreignAndDown = try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(
+                families: [family("foreign"), family("down")],
+                policy: EndpointPolicy(crossFamilyFailover: true)
+            ),
+            probe: CountingProbe { index, family in
+                let chainId = family.id == "foreign" ? "foreign-secret-chain" : "thorchain-1"
+                if family.id == "down" {
+                    return outcomes(
+                        index: index,
+                        family: family,
+                        node: .failure(.transport(kind: .connection)),
+                        block: .failure(.transport(kind: .connection)),
+                        comet: .failure(.transport(kind: .connection))
+                    )
+                }
+                return outcomes(
+                    index: index,
+                    family: family,
+                    node: .success(.init(chainId: chainId)),
+                    block: .success(.init(chainId: chainId, latestHeight: 100)),
+                    comet: .success(.init(chainId: chainId, latestHeight: 100, catchingUp: false))
+                )
+            },
+            clock: TestEndpointClock()
+        )
+        let outageError = await leaseError(foreignAndDown)
+        XCTAssertEqual(outageError, .temporarilyUnavailable)
+        let laterOutageError = await leaseError(foreignAndDown)
+        XCTAssertEqual(laterOutageError, .temporarilyUnavailable)
+    }
+
+    func testFailoverPolicyStopsProbingFamilyThatFailedIdentityButStillCountsIt() async throws {
+        let turnsForeign = LockedFlag()
+        let probe = CountingProbe { index, family in
+            let foreign = family.id == "foreign" || turnsForeign.value
+            let chainId = foreign ? "foreign-secret-chain" : "thorchain-1"
+            return outcomes(
+                index: index,
+                family: family,
+                node: .success(.init(chainId: chainId)),
+                block: .success(.init(chainId: chainId, latestHeight: 100)),
+                comet: .success(.init(chainId: chainId, latestHeight: 100, catchingUp: false))
+            )
+        }
+        let pool = try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(
+                families: [family("foreign"), family("healthy")],
+                policy: EndpointPolicy(crossFamilyFailover: true)
+            ),
+            probe: probe,
+            clock: TestEndpointClock()
+        )
+
+        let lease = try await pool.lease(excludingFamilyIds: [])
+        XCTAssertEqual(lease.family.id, "healthy")
+        let refreshed = try await pool.freshLease(excludingFamilyIds: [])
+        XCTAssertEqual(refreshed.family.id, "healthy")
+        let afterRefresh = await probe.countsByFamily
+        XCTAssertEqual(afterRefresh, ["foreign": 1, "healthy": 2])
+
+        // The unprobed family still counts as failed: once the last one fails identity too,
+        // the pool locks with the identity error of the first family in configuration order.
+        turnsForeign.set()
+        _ = try? await pool.freshLease(excludingFamilyIds: [])
+        let locked = await leaseError(pool)
+        XCTAssertEqual(locked, .identityFailure(
+            expected: "thorchain-1",
+            familyId: "foreign",
+            role: .cosmosRest,
+            request: .cosmosNodeInfo,
+            code: .foreign
+        ))
+        let final = await probe.countsByFamily
+        XCTAssertEqual(final, ["foreign": 1, "healthy": 3])
+    }
+
     func testCosmosAndCometRoleHeightSkewIsAcceptedInBothDirections() async throws {
         for heights: (Int64, Int64) in [(100, 101), (101, 100)] {
             let family = try family("skew-\(heights.0)-\(heights.1)")
@@ -574,6 +874,21 @@ final class EndpointPoolTests: XCTestCase {
         }
     }
 
+    private func failoverPool(ids: [String], cometHeights: [Int64]) throws -> EndpointPool {
+        let families = try ids.map { try family($0) }
+        return try EndpointPool(
+            network: .mainnet,
+            configuration: EndpointConfiguration(
+                families: families,
+                policy: EndpointPolicy(crossFamilyFailover: true)
+            ),
+            probe: CountingProbe { index, family in
+                healthy(index: index, family: family, heights: (cometHeights[index], cometHeights[index]))
+            },
+            clock: TestEndpointClock()
+        )
+    }
+
     private func family(_ id: String) throws -> EndpointFamilyDescriptor {
         try EndpointFamilyDescriptor(
             id: id,
@@ -586,6 +901,7 @@ final class EndpointPoolTests: XCTestCase {
 private actor CountingProbe: INodeProber {
     private let handler: @Sendable (Int, EndpointFamilyDescriptor) -> [IndexedProbeOutcome]
     private(set) var count = 0
+    private(set) var countsByFamily = [String: Int]()
 
     init(handler: @escaping @Sendable (Int, EndpointFamilyDescriptor) -> [IndexedProbeOutcome]) {
         self.handler = handler
@@ -593,6 +909,7 @@ private actor CountingProbe: INodeProber {
 
     func probe(index: Int, family: EndpointFamilyDescriptor) async -> [IndexedProbeOutcome] {
         count += 1
+        countsByFamily[family.id, default: 0] += 1
         return handler(index, family)
     }
 }
@@ -681,6 +998,19 @@ private actor SequencedBlockingProbe: INodeProber {
             await withCheckedContinuation { releases[call] = $0 }
         }
         return healthy(index: index, family: family, heights: (100, 100))
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    var value: Bool {
+        lock.withLock { flag }
+    }
+
+    func set() {
+        lock.withLock { flag = true }
     }
 }
 

@@ -34,10 +34,21 @@ struct ReadOperationCoordinator: IAccountProvider {
         self.wallClock = wallClock
     }
 
-    // Retries stay on the same provider: it is chosen in settings, and quietly moving to
-    // another one would contradict that choice. Three tries, a second apart then two,
-    // which reads as a long loading rather than an error the user cannot act on.
+    // Pinned mode (the default): retries stay on the same provider, because it is chosen in
+    // settings and quietly moving to another one would contradict that choice. Three tries,
+    // a second apart then two, which reads as a long loading rather than an error the user
+    // cannot act on. With `EndpointPolicy.crossFamilyFailover` the host has asked for the
+    // opposite: a failing family is put on a cooldown and the next one is tried at once.
     private static let retryDelays: [TimeInterval] = [1, 2]
+
+    // Failover mode: how long a family that failed a read is skipped, unless the node sent
+    // Retry-After. Doubles with each attempt of the same read, up to this cap.
+    private static let maximumFailoverCooldown = 8
+
+    // Failover mode: the longest Retry-After honoured as a cooldown, the same bound the
+    // live client applies when it parses the header, so a node cannot keep itself out of
+    // the pool for longer whatever the client reports.
+    private static let maximumRetryAfterCooldown = 60
 
     // A dead connection answers nothing at all, while a healthy read has never taken
     // more than eight seconds. The first attempt is therefore impatient and the later
@@ -45,11 +56,26 @@ struct ReadOperationCoordinator: IAccountProvider {
     private static let attemptTimeouts: [TimeInterval] = [8]
 
     func read(address: Address) async throws -> AccountReadTransport {
-        let attempts = configuration.policy.maximumAttempts ?? Self.retryDelays.count + 1
+        let failover = configuration.policy.crossFamilyFailover
+        let attempts = failover
+            ? configuration.effectiveMaximumAttempts
+            : configuration.policy.maximumAttempts ?? Self.retryDelays.count + 1
+        var excluded = Set<String>()
+        var lastFailure: ReadFailure?
 
         for attempt in 1 ... attempts {
             try Task.checkCancellation()
-            let lease = try await pool.readLease(excludingFamilyIds: [])
+            let lease: EndpointLease
+            do {
+                lease = try await pool.readLease(excludingFamilyIds: excluded)
+            } catch let error as ProviderError {
+                // Every family is excluded or cooling down after a failed read: what the
+                // user is shown is that read failure, which names the node, rather than
+                // the pool having nothing left to offer. Any other pool error says something
+                // the read failure does not, and is thrown as it is.
+                if let lastFailure, error.isPoolExhausted { throw lastFailure.error }
+                throw error
+            }
             try Task.checkCancellation()
 
             let outcome = await runAttempt(
@@ -82,9 +108,33 @@ struct ReadOperationCoordinator: IAccountProvider {
                 if case .cancelled = failure { throw CancellationError() }
                 // The last failure is what the user is shown, so it is thrown as it came
                 // rather than flattened into "attempts exhausted".
-                guard failure.isRetryable(statusCodes: configuration.policy.retryableStatusCodes),
-                      attempt < attempts
-                else { throw failure.error }
+                guard failure.isRetryable(statusCodes: configuration.policy.retryableStatusCodes) else {
+                    throw failure.error
+                }
+
+                if failover {
+                    lastFailure = failure
+                    let cooldown = TimeInterval(
+                        failure.retryAfterSeconds.map { min(max($0, 0), Self.maximumRetryAfterCooldown) }
+                            ?? min(1 << (attempt - 1), Self.maximumFailoverCooldown)
+                    )
+                    let retryNotBefore = endpointClock.now.advanced(seconds: cooldown)
+                    let endpointFailure: EndpointFailure
+                    switch failure {
+                    case let .read(.httpStatus(_, code, _)):
+                        endpointFailure = .retryableStatus(code: code, retryNotBefore: retryNotBefore)
+                    default:
+                        endpointFailure = .transport(retryNotBefore: retryNotBefore)
+                    }
+                    guard await pool.recordFailure(for: lease, failure: endpointFailure) else {
+                        throw ThorNodeReadError.staleLease
+                    }
+                    excluded.insert(lease.family.id)
+                    guard attempt < attempts else { throw failure.error }
+                    continue
+                }
+
+                guard attempt < attempts else { throw failure.error }
 
                 let delay = failure.retryAfterSeconds.map(TimeInterval.init) ?? Self.retryDelays[min(attempt - 1, Self.retryDelays.count - 1)]
                 try await sleeper(delay)
@@ -201,6 +251,15 @@ private enum ReadFailure: Error, Equatable, Sendable {
     func isRetryable(statusCodes: Set<Int>) -> Bool {
         guard case let .read(error) = self else { return false }
         return error.isRetryable(statusCodes: statusCodes)
+    }
+}
+
+private extension ProviderError {
+    var isPoolExhausted: Bool {
+        switch self {
+        case .temporarilyUnavailable, .noEligibleFamily: true
+        default: false
+        }
     }
 }
 

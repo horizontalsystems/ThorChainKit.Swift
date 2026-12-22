@@ -45,6 +45,44 @@ final class LiveNodeProbeTests: XCTestCase {
         XCTAssertTrue(requests.allSatisfy { $0.value(forHTTPHeaderField: "X-Client-ID") == "fixture-client" })
     }
 
+    func testProbeRequestsCarryPolicyProbeTimeoutWhenSet() async throws {
+        let responses: [String: ProbeTransport.Response] = [
+            "/cosmos/base/tendermint/v1beta1/node_info": .json(
+                #"{"default_node_info":{"network":"thorchain-1"}}"#
+            ),
+            "/cosmos/base/tendermint/v1beta1/blocks/latest": .json(
+                #"{"block":{"header":{"chain_id":"thorchain-1","height":"101"}}}"#
+            ),
+            "/status": .json(
+                #"{"result":{"node_info":{"network":"thorchain-1"},"sync_info":{"latest_block_height":"101","catching_up":false}}}"#
+            ),
+        ]
+
+        let timed = ProbeTransport(responses: responses)
+        let timedConfiguration = try EndpointConfiguration(
+            families: [plainFamily()],
+            requestTimeout: 15,
+            policy: EndpointPolicy(probeTimeout: 8)
+        )
+        _ = try await LiveNodeProbe(configuration: timedConfiguration, transport: timed).probe(
+            index: 0,
+            family: plainFamily()
+        )
+        let timedRequests = await timed.requests
+        XCTAssertEqual(timedRequests.count, 3)
+        XCTAssertTrue(timedRequests.allSatisfy { $0.timeoutInterval == 8 })
+
+        let untimed = ProbeTransport(responses: responses)
+        let untimedConfiguration = try EndpointConfiguration(families: [plainFamily()], requestTimeout: 15)
+        _ = try await LiveNodeProbe(configuration: untimedConfiguration, transport: untimed).probe(
+            index: 0,
+            family: plainFamily()
+        )
+        let untimedRequests = await untimed.requests
+        XCTAssertEqual(untimedRequests.count, 3)
+        XCTAssertTrue(untimedRequests.allSatisfy { $0.timeoutInterval == 15 })
+    }
+
     func testProbeClassifiesStatusAndInvalidFieldWithoutThrowing() async throws {
         let transport = ProbeTransport(responses: [
             "/cosmos/base/tendermint/v1beta1/node_info": .status(429, retryAfter: "12"),
