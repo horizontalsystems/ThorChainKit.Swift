@@ -1,3 +1,4 @@
+import BigInt
 import Foundation
 
 enum MidgardProviderError: Error, Equatable, Sendable {
@@ -15,9 +16,14 @@ protocol IHistoryProvider: Sendable {
     func fetchActions(address: String, limit: Int, nextPageToken: String?, transactionID: TransactionID?) async throws -> MidgardActionPage
 }
 
+protocol IBondsProvider: Sendable {
+    /// The address's bond on every node that lists it as a provider; empty when none does.
+    func fetchBonds(address: String) async throws -> [Bond]
+}
+
 /// THOR-specific historical transport. Unlike a THORNode endpoint family,
 /// Midgard only supplies indexed actions and cannot provide a chain-height lease.
-struct MidgardProvider: IHistoryProvider, Sendable {
+struct MidgardProvider: IHistoryProvider, IBondsProvider, Sendable {
     private let baseURLs: [URL]
     private let requestTimeout: TimeInterval
     private let clientId: String?
@@ -39,16 +45,49 @@ struct MidgardProvider: IHistoryProvider, Sendable {
         guard !address.isEmpty, (1 ... 50).contains(limit), !baseURLs.isEmpty else {
             throw MidgardProviderError.invalidResponse
         }
+        return try await withFailover { baseURL in
+            try await fetchActions(
+                baseURL: baseURL,
+                address: address,
+                limit: limit,
+                nextPageToken: nextPageToken,
+                transactionID: transactionID
+            )
+        }
+    }
+
+    func fetchBonds(address: String) async throws -> [Bond] {
+        guard !address.isEmpty, !baseURLs.isEmpty else { throw MidgardProviderError.invalidResponse }
+        return try await withFailover { baseURL in
+            let request = RequestBuilder(baseURL: baseURL, requestTimeout: requestTimeout, clientId: clientId).request(path: ["v2", "bonds", address])
+            return try await Self.parseBonds(data(for: request), expectedAddress: address)
+        }
+    }
+
+    static func parseBonds(_ data: Data, expectedAddress: String) throws -> [Bond] {
+        guard let envelope = try? JSONDecoder().decode(MidgardBondsEnvelope.self, from: data),
+              envelope.address == expectedAddress,
+              let nodes = envelope.nodes
+        else {
+            throw MidgardProviderError.invalidResponse
+        }
+        return try nodes.map { node in
+            guard let nodeAddress = node.address, !nodeAddress.isEmpty,
+                  let amount = node.bond.flatMap(BigUInt.init(canonicalDecimal:)),
+                  let status = node.status
+            else {
+                throw MidgardProviderError.invalidResponse
+            }
+            return Bond(nodeAddress: nodeAddress, amount: amount, status: NodeStatus(rawStatus: status))
+        }
+    }
+
+    // A client error is a definitive answer, not a provider outage.
+    private func withFailover<T>(_ operation: (URL) async throws -> T) async throws -> T {
         var lastFailure: MidgardProviderError = .unavailable
         for baseURL in baseURLs {
             do {
-                return try await fetchActions(
-                    baseURL: baseURL,
-                    address: address,
-                    limit: limit,
-                    nextPageToken: nextPageToken,
-                    transactionID: transactionID
-                )
+                return try await operation(baseURL)
             } catch is CancellationError {
                 throw CancellationError()
             } catch let failure as MidgardProviderError {
@@ -77,6 +116,22 @@ struct MidgardProvider: IHistoryProvider, Sendable {
                 transactionID.map { URLQueryItem(name: "txid", value: $0.hash) },
             ].compactMap { $0 }
         )
+        let data = try await data(for: request)
+        do {
+            let envelope = try JSONDecoder().decode(MidgardActionsEnvelope.self, from: data)
+            guard let actions = envelope.actions else { throw MidgardProviderError.invalidResponse }
+            return MidgardActionPage(
+                actions: actions,
+                nextPageToken: envelope.meta?.nextPageToken?.isEmpty == false ? envelope.meta?.nextPageToken : nil
+            )
+        } catch let error as MidgardProviderError {
+            throw error
+        } catch {
+            throw MidgardProviderError.invalidResponse
+        }
+    }
+
+    private func data(for request: URLRequest) async throws -> Data {
         let data: Data
         let response: HTTPURLResponse
         do {
@@ -95,18 +150,7 @@ struct MidgardProvider: IHistoryProvider, Sendable {
         case 500 ... 599: throw MidgardProviderError.unavailable
         default: throw MidgardProviderError.invalidResponse
         }
-        do {
-            let envelope = try JSONDecoder().decode(MidgardActionsEnvelope.self, from: data)
-            guard let actions = envelope.actions else { throw MidgardProviderError.invalidResponse }
-            return MidgardActionPage(
-                actions: actions,
-                nextPageToken: envelope.meta?.nextPageToken?.isEmpty == false ? envelope.meta?.nextPageToken : nil
-            )
-        } catch let error as MidgardProviderError {
-            throw error
-        } catch {
-            throw MidgardProviderError.invalidResponse
-        }
+        return data
     }
 
     private static func isJSON(_ value: String?) -> Bool {
@@ -159,6 +203,17 @@ private struct MidgardActionsEnvelope: Decodable {
     struct Meta: Decodable { let nextPageToken: String? }
     let actions: [MidgardAction]?
     let meta: Meta?
+}
+
+private struct MidgardBondsEnvelope: Decodable {
+    struct Node: Decodable {
+        let address: String?
+        let bond: String?
+        let status: String?
+    }
+
+    let address: String?
+    let nodes: [Node]?
 }
 
 private struct FlexibleInt64: Decodable {

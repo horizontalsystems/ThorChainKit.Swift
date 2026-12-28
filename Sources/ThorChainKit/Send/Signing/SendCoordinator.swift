@@ -84,7 +84,8 @@ actor SendCoordinator {
                     asset: network.chain.asset(for: h1.denom.rawValue),
                     amount: quote.amount,
                     memo: memo,
-                    publicKey: publicKey
+                    publicKey: publicKey,
+                    allowsZeroAmount: h1.allowsZeroAmount
                 )
             } else {
                 payload = try DirectSignCodec.makeSignPayload(snapshot: h1, quote: prepared, publicKey: publicKey, sequence: effectiveSequence)

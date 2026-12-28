@@ -14,6 +14,8 @@ final class SendPolicyTests: XCTestCase {
         XCTAssertThrowsError(try policy.resolve(amount: .exact(0))) {
             XCTAssertEqual($0 as? SendError, .invalidAmount)
         }
+        // Only an UNBOND quote asks for this: its amount travels in the memo.
+        XCTAssertEqual(try policy.resolve(amount: .exact(0), allowingZero: true), 0)
     }
 
     func testMemoUsesUTF8BytesAndCanonicalPositiveLimit() throws {

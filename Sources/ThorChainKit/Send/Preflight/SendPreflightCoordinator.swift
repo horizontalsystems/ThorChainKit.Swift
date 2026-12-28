@@ -22,9 +22,12 @@ struct SendQuoteRequest: Sendable {
     // What is being sent. The network fee is always charged in RUNE, so a non-RUNE
     // denom draws the amount and the fee from two different balances.
     let denom: Denom
+    // Set only by `unbondQuote`: THORNode rejects an UNBOND that carries coins.
+    let allowsZeroAmount: Bool
 
-    init(sender: Address, recipient: Address?, amount: SendAmount, memo: String? = nil, denom: Denom = .rune) {
+    init(sender: Address, recipient: Address?, amount: SendAmount, memo: String? = nil, denom: Denom = .rune, allowsZeroAmount: Bool = false) {
         self.sender = sender; self.recipient = recipient; self.amount = amount; self.memo = memo; self.denom = denom
+        self.allowsZeroAmount = allowsZeroAmount
     }
 }
 
@@ -251,9 +254,9 @@ struct ThorNodeSendPreflightProvider: ISendPreflightProvider {
         } else {
             classification = .user
         }
-        let amount = try policy.resolve(amount: request.amount)
+        let amount = try policy.resolve(amount: request.amount, allowingZero: request.allowsZeroAmount)
         try policy.validate(memo: request.memo)
-        return try SendSnapshotResult(snapshot: SendSnapshot(familyID: lease.family.id, chainID: lease.verifiedChainId, height: height, sender: request.sender.raw, recipient: request.recipient?.raw ?? "", accountNumber: accountValue.accountNumber, sequence: accountValue.sequence, amount: amount, nativeFee: nativeFee, denom: request.denom, mimir: mimirSnapshot, memoMaximumBytes: memoMaximum, recipientClassification: classification, policyRevision: forbidden.revision, accountPublicKey: accountValue.publicKeyTypeURL, accountPublicKeyData: accountValue.publicKeyData, restEndpoint: lease.family.cosmosRestURL.absoluteString, rpcEndpoint: lease.family.cometBftURL.absoluteString, manifestRevision: SendRoutes.manifestRevision(chain: chain)), attempt: routeAttempt)
+        return try SendSnapshotResult(snapshot: SendSnapshot(familyID: lease.family.id, chainID: lease.verifiedChainId, height: height, sender: request.sender.raw, recipient: request.recipient?.raw ?? "", accountNumber: accountValue.accountNumber, sequence: accountValue.sequence, amount: amount, nativeFee: nativeFee, denom: request.denom, mimir: mimirSnapshot, memoMaximumBytes: memoMaximum, recipientClassification: classification, policyRevision: forbidden.revision, accountPublicKey: accountValue.publicKeyTypeURL, accountPublicKeyData: accountValue.publicKeyData, restEndpoint: lease.family.cosmosRestURL.absoluteString, rpcEndpoint: lease.family.cometBftURL.absoluteString, manifestRevision: SendRoutes.manifestRevision(chain: chain), allowsZeroAmount: request.allowsZeroAmount), attempt: routeAttempt)
     }
 
     // The map omits keys that were never set; the per-key route reported those as -1.

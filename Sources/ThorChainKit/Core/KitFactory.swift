@@ -11,12 +11,7 @@ public extension Kit {
             throw KitConfigurationError.invalidWalletId
         }
 
-        var namespaceInput = Data(walletId.utf8)
-        namespaceInput.append(0)
-        namespaceInput.append(contentsOf: address.network.persistenceKey.utf8)
-        let namespace = SHA256.hash(data: namespaceInput)
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let namespace = persistenceNamespace(walletId: walletId, network: address.network)
 
         let databaseDirectory = try databaseDirectory()
         let syncerStorage = try SyncerStorage(
@@ -53,6 +48,22 @@ public extension Kit {
             client: liveClient,
             configuration: endpoints
         )
+        let midgardProvider = MidgardProvider(
+            baseURLs: endpoints.midgardURLs,
+            requestTimeout: endpoints.requestTimeout,
+            clientId: endpoints.clientId
+        )
+        let nodeInfoClient = NodeInfoClient(network: address.network, pool: pool, client: liveClient, configuration: endpoints)
+        let bondManager = address.network.supportsBonding ? BondManager(
+            address: address.raw,
+            network: address.network,
+            bondsProvider: midgardProvider,
+            nodeInfoProvider: nodeInfoClient,
+            storage: accountInfoStorage
+        ) : nil
+        let outcomeClients = Dictionary(uniqueKeysWithValues: endpoints.families.map { family in
+            (family.id, TransactionOutcomeClient(baseURL: family.cosmosRestURL, requestTimeout: endpoints.requestTimeout, clientId: endpoints.clientId, transport: URLSessionTransport()))
+        })
         let publicationBarrier = PendingPublicationBarrier()
         let journal = SendJournal(storage: transactionStorage, persistenceNamespace: namespace)
         let pendingTransactionManager = PendingTransactionManager(
@@ -66,18 +77,23 @@ public extension Kit {
             repository: transactionRepository,
             journal: journal,
             pendingTransactionManager: pendingTransactionManager,
-            chain: address.network.chain
+            chain: address.network.chain,
+            bondAmount: { nodeAddress in bondManager?.bonds.first { $0.nodeAddress == nodeAddress }?.amount }
         )
         try transactionManager.reconcileLocalTransactions()
         let transactionSyncer = endpoints.midgardURLs.isEmpty ? nil : TransactionSyncer(
-            provider: MidgardProvider(
-                baseURLs: endpoints.midgardURLs,
-                requestTimeout: endpoints.requestTimeout,
-                clientId: endpoints.clientId
-            ),
+            provider: midgardProvider,
             repository: transactionRepository,
             transactionManager: transactionManager,
-            address: address
+            address: address,
+            outcomeOperation: { transactionID in
+                guard let lease = try? await pool.lease(excludingFamilyIds: []), let client = outcomeClients[lease.family.id] else { return .undecided }
+                return await client.outcome(transactionID: transactionID)
+            },
+            sequenceOperation: {
+                guard let lease = try? await pool.lease(excludingFamilyIds: []), let client = accountClients[lease.family.id] else { return nil }
+                return try? await client.fetchAccount(address: address.raw).sequence
+            }
         )
         let transactionSender = TransactionSender(
             address: address,
@@ -108,7 +124,8 @@ public extension Kit {
             reader: reader,
             storage: syncerStorage,
             address: address,
-            transactionSyncer: transactionSyncer
+            transactionSyncer: transactionSyncer,
+            bondManager: bondManager
         )
         let preflight = SendPreflightCoordinator(
             runtime: transactionSender,
@@ -128,8 +145,50 @@ public extension Kit {
             transactionManager: transactionManager,
             transactionSyncer: transactionSyncer,
             preflight: preflight,
-            persistenceNamespace: namespace
+            persistenceNamespace: namespace,
+            bondManager: bondManager,
+            nodeInfoProvider: nodeInfoClient
         )
+    }
+
+    /// Removes the databases of every wallet not in `exceptWalletIds`, on every network. A kept
+    /// wallet's mainnet and Maya databases stay; the ids of other networks are not known here,
+    /// so their databases are removed too and re-synced when the kit is next created.
+    ///
+    /// `createdBefore`: a time no later than when the ids were collected. A database created
+    /// since then may belong to a wallet added since, whose id is not among them, and stays.
+    static func clear(exceptWalletIds: [String], createdBefore: Date) throws {
+        try clear(exceptWalletIds: exceptWalletIds, createdBefore: createdBefore, directory: databaseDirectory())
+    }
+
+    internal static func clear(exceptWalletIds: [String], createdBefore: Date, directory: URL) throws {
+        let kept = Set(exceptWalletIds.flatMap { walletId in
+            [Network.mainnet, .mayaMainnet].map { persistenceNamespace(walletId: walletId, network: $0) }
+        })
+        let prefixes = ["syncer-state-storage-", "account-info-storage-", "transactions-"]
+
+        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.creationDateKey]) {
+            let name = url.lastPathComponent
+            guard let prefix = prefixes.first(where: { name.hasPrefix($0) }),
+                  let suffix = name.range(of: ".sqlite")
+            else { continue }
+
+            let namespace = name[..<suffix.lowerBound].dropFirst(prefix.count)
+            guard !kept.contains(String(namespace)),
+                  let createdAt = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate, createdAt < createdBefore
+            else { continue }
+
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
+    internal static func persistenceNamespace(walletId: String, network: Network) -> String {
+        var namespaceInput = Data(walletId.utf8)
+        namespaceInput.append(0)
+        namespaceInput.append(contentsOf: network.persistenceKey.utf8)
+        return SHA256.hash(data: namespaceInput)
+            .map { String(format: "%02x", $0) }
+            .joined()
     }
 
     internal static func fixture(
@@ -144,12 +203,7 @@ public extension Kit {
             throw KitConfigurationError.invalidWalletId
         }
 
-        var namespaceInput = Data(walletId.utf8)
-        namespaceInput.append(0)
-        namespaceInput.append(contentsOf: address.network.persistenceKey.utf8)
-        let namespace = SHA256.hash(data: namespaceInput)
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let namespace = persistenceNamespace(walletId: walletId, network: address.network)
         let fixtureDatabaseDirectory = URL(fileURLWithPath: databasePath).deletingLastPathComponent()
         let syncerStorage = try SyncerStorage(
             databaseDirectoryUrl: fixtureDatabaseDirectory,

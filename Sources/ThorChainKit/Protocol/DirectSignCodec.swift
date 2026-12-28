@@ -63,8 +63,8 @@ enum DirectSignCodec {
 
     /// A deposit has no recipient: it addresses the chain itself, and its instruction
     /// lives in the message memo rather than the transaction body.
-    static func makeDepositSignPayload(context: DepositContext, asset: Asset, amount: BigUInt, memo: String, publicKey: Data) throws -> SignPayload {
-        guard amount > 0, !memo.isEmpty,
+    static func makeDepositSignPayload(context: DepositContext, asset: Asset, amount: BigUInt, memo: String, publicKey: Data, allowsZeroAmount: Bool = false) throws -> SignPayload {
+        guard amount > 0 || allowsZeroAmount, !memo.isEmpty,
               publicKey.count == 33, publicKey.first == 2 || publicKey.first == 3
         else { throw SendError.operationUnavailable }
 

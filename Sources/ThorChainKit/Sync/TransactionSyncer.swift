@@ -8,11 +8,19 @@ final class TransactionSyncer: @unchecked Sendable {
     private static let pageLimit = 50
     private static let maximumPageCount = 20
     private static let pendingRefreshLimit = 10
+    // An accepted transaction is included within a block or two. One the node still does not
+    // know after this long is not going to be.
+    private static let sentNotFoundTimeout: TimeInterval = 30 * 60
 
     private let provider: any IHistoryProvider
     private let repository: TransactionRepository
     private let transactionManager: TransactionManager
     private let address: Address
+    // Settles transactions the kit sent itself when Midgard never reports them.
+    private let outcomeOperation: (@Sendable (TransactionID) async -> TransactionOutcome)?
+    // The account's next unused sequence; nil when it could not be read.
+    private let sequenceOperation: (@Sendable () async -> UInt64?)?
+    private let now: @Sendable () -> Date
     private let dispatcher = DispatchQueue(label: "io.horizontalsystems.thorchain-kit.transaction-syncer")
     private let dispatcherKey = DispatchSpecificKey<UInt8>()
     private let stateSubject = CurrentValueSubject<TransactionSyncState, Never>(.notSynced(error: .notStarted))
@@ -29,16 +37,24 @@ final class TransactionSyncer: @unchecked Sendable {
         let newestTimestampNanoseconds: Int64?
     }
 
+    private struct PendingSyncResult {
+        var reported = [Transaction]()
+        var settled = [SettledTransaction]()
+    }
+
     private struct BackfillSyncResult {
         let transactions: [Transaction]
         let nextPageToken: String?
     }
 
-    init(provider: any IHistoryProvider, repository: TransactionRepository, transactionManager: TransactionManager, address: Address) {
+    init(provider: any IHistoryProvider, repository: TransactionRepository, transactionManager: TransactionManager, address: Address, outcomeOperation: (@Sendable (TransactionID) async -> TransactionOutcome)? = nil, sequenceOperation: (@Sendable () async -> UInt64?)? = nil, now: @escaping @Sendable () -> Date = { Date() }) {
         self.provider = provider
         self.repository = repository
         self.transactionManager = transactionManager
         self.address = address
+        self.outcomeOperation = outcomeOperation
+        self.sequenceOperation = sequenceOperation
+        self.now = now
         dispatcher.setSpecific(key: dispatcherKey, value: 1)
     }
 
@@ -64,7 +80,7 @@ final class TransactionSyncer: @unchecked Sendable {
         syncID = activeSyncID
         stateSubject.send(.syncing)
         guard syncing, syncID == activeSyncID else { return }
-        task = Task { [weak self, provider, repository, address] in
+        task = Task { [weak self, provider, repository, transactionManager, address, outcomeOperation, sequenceOperation, now] in
             do {
                 let cursor = try repository.cursor()
                 let recent = try await Self.fetchRecent(
@@ -82,8 +98,12 @@ final class TransactionSyncer: @unchecked Sendable {
                 let pending = try await Self.fetchPending(
                     provider: provider,
                     repository: repository,
+                    transactionManager: transactionManager,
                     address: address,
-                    recentHashes: recent.hashes
+                    recentHashes: recent.hashes,
+                    outcomeOperation: outcomeOperation,
+                    sequenceOperation: sequenceOperation,
+                    now: now
                 )
                 try self?.commit(pending: pending, syncID: activeSyncID)
                 self?.finish(.synced, syncID: activeSyncID)
@@ -167,13 +187,17 @@ final class TransactionSyncer: @unchecked Sendable {
     private static func fetchPending(
         provider: any IHistoryProvider,
         repository: TransactionRepository,
+        transactionManager: TransactionManager,
         address: Address,
-        recentHashes: Set<String>
-    ) async throws -> [Transaction] {
+        recentHashes: Set<String>,
+        outcomeOperation: (@Sendable (TransactionID) async -> TransactionOutcome)?,
+        sequenceOperation: (@Sendable () async -> UInt64?)?,
+        now: @Sendable () -> Date
+    ) async throws -> PendingSyncResult {
         let stale = try repository.pendingTransactions()
             .filter { !recentHashes.contains($0.transactionId.hash) }
             .prefix(pendingRefreshLimit)
-        var refreshed = [Transaction]()
+        var result = PendingSyncResult()
         for pending in stale {
             try Task.checkCancellation()
             let page = try await provider.fetchActions(
@@ -183,11 +207,44 @@ final class TransactionSyncer: @unchecked Sendable {
                 transactionID: pending.transactionId
             )
             try Task.checkCancellation()
-            for transaction in try page.actions.compactMap(transaction) where transaction.transactionId == pending.transactionId {
-                refreshed.append(transaction)
+            let found = try page.actions.compactMap(transaction).filter { $0.transactionId == pending.transactionId }
+            result.reported.append(contentsOf: found)
+
+            if found.isEmpty, pending.isSentLocally, let outcomeOperation, let sequenceOperation,
+               let record = transactionManager.sentRecord(transactionID: pending.transactionId)
+            {
+                let overdue = now().timeIntervalSince(pending.timestamp) > sentNotFoundTimeout
+                let outcome = await outcomeOperation(pending.transactionId)
+                try Task.checkCancellation()
+                guard canBeFailed(outcome, overdue: overdue) else { continue }
+                // Read after the outcome: a transaction included in between then counts as used.
+                let nextSequence = await sequenceOperation()
+                try Task.checkCancellation()
+                if let nextSequence, isFailed(outcome, sequenceUsed: nextSequence > record.sequence, overdue: overdue) {
+                    result.settled.append(SettledTransaction(transaction: pending.failed(), generation: record.broadcastGeneration))
+                }
             }
         }
-        return refreshed
+        return result
+    }
+
+    /// Midgard only indexes what a transaction did. One that was included but failed to
+    /// execute did nothing, so Midgard never reports it and its local row would stay pending
+    /// forever. One node's word is not enough to call it failed, as the user may then send it
+    /// again: the account's sequence has to agree. An included transaction used its sequence.
+    /// One not included left it unused, and with the sequence unused for this long nothing was
+    /// executed, whatever else the node says. A row that gets no such answer stays pending.
+    private static func isFailed(_ outcome: TransactionOutcome, sequenceUsed: Bool, overdue: Bool) -> Bool {
+        switch outcome {
+        case let .included(code): return code.map { $0 != 0 && (sequenceUsed || overdue) } ?? false
+        case .notFound: return overdue && !sequenceUsed
+        case .undecided: return false
+        }
+    }
+
+    /// Whether the sequence could still decide it; saves reading the account otherwise.
+    private static func canBeFailed(_ outcome: TransactionOutcome, overdue: Bool) -> Bool {
+        isFailed(outcome, sequenceUsed: true, overdue: overdue) || isFailed(outcome, sequenceUsed: false, overdue: overdue)
     }
 
     static func transaction(_ action: MidgardAction) throws -> Transaction? {
@@ -270,9 +327,10 @@ final class TransactionSyncer: @unchecked Sendable {
         }
     }
 
-    private func commit(pending: [Transaction], syncID: UUID) throws {
+    private func commit(pending: PendingSyncResult, syncID: UUID) throws {
         try withActiveSync(syncID) { [self] in
-            _ = try self.transactionManager.save(transactions: pending)
+            _ = try self.transactionManager.save(transactions: pending.reported)
+            try self.transactionManager.save(settled: pending.settled)
             self.transactionManager.process(initial: false)
         }
     }

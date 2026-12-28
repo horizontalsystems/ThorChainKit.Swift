@@ -2,7 +2,7 @@ import Foundation
 import GRDB
 
 final class AccountInfoStorage {
-    private let dbPool: DatabasePool
+    let dbPool: DatabasePool
 
     init(databaseDirectoryUrl: URL, databaseFileName: String) throws {
         let databaseURL = databaseDirectoryUrl.appendingPathComponent("\(databaseFileName).sqlite")
@@ -32,6 +32,14 @@ final class AccountInfoStorage {
             try db.create(table: "balances") { table in
                 table.column("denom", .text).primaryKey()
                 table.column("amount_decimal_string", .text).notNull()
+            }
+        }
+
+        migrator.registerMigration("createBonds") { db in
+            try db.create(table: "bonds") { table in
+                table.column("node_address", .text).primaryKey()
+                table.column("amount_decimal_string", .text).notNull()
+                table.column("status", .text).notNull()
             }
         }
 

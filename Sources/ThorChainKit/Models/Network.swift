@@ -63,6 +63,10 @@ public struct Network: Hashable, Sendable {
     public var decimals: Int { chain.decimals }
     public var protocolPath: String { chain.protocolPath }
 
+    /// Whether node bonding (BOND/UNBOND of the native asset) applies. Maya bonds liquidity
+    /// units instead, which the kit does not model.
+    public var supportsBonding: Bool { chain == .thor }
+
     public static let mainnet = try! Network(
         environment: .mainnet,
         expectedChainId: "thorchain-1",

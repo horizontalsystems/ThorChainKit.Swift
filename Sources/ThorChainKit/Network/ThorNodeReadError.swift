@@ -3,6 +3,7 @@ import Foundation
 enum ThorNodeReadOperation: String, Equatable, Sendable {
     case account
     case balances
+    case node
 }
 
 enum ThorNodeReadError: Error, Equatable, Sendable {

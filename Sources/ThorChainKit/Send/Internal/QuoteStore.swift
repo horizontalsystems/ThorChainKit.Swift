@@ -43,7 +43,7 @@ final class QuoteStore: Sendable {
             let amount = BigUInt(amountMagnitude)
             let fee = BigUInt(nativeFeeMagnitude)
             let totalDebit = BigUInt(totalDebitMagnitude)
-            guard Self.isCanonicalMagnitude(amountMagnitude, value: amount, allowingZero: false),
+            guard Self.isCanonicalMagnitude(amountMagnitude, value: amount, allowingZero: preflightContext?.allowsZeroAmount ?? false),
                   Self.isCanonicalMagnitude(nativeFeeMagnitude, value: fee, allowingZero: true),
                   Self.isCanonicalMagnitude(totalDebitMagnitude, value: totalDebit, allowingZero: false),
                   amount + fee == totalDebit,

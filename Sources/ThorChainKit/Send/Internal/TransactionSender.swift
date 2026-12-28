@@ -397,7 +397,10 @@ actor TransactionSender {
             switch BroadcastClassifier.classify(localHash: handoff.transaction.transactionID, response: response) {
             case .checkTxAccepted:
                 guard (try? journal.transition(transactionID: handoff.transaction.transactionID, from: .broadcasting, expectedGeneration: 1, to: .checkTxAccepted, generation: 1, code: response.code, codespace: response.codespace, sanitizedLog: response.sanitizedLog)) == true else {
-                    return SendSubmission(transactionId: handoff.transaction.transactionID, state: .unknown)
+                    // A sync that found the transaction on chain first has ended its journal entry.
+                    let row = try? historyTransactionManager?.transaction(transactionID: handoff.transaction.transactionID)
+                    let onChain = row.map { !$0.isSentLocally } ?? false
+                    return SendSubmission(transactionId: handoff.transaction.transactionID, state: onChain ? .checkTxAccepted : .unknown)
                 }
                 refreshTransactionState()
                 return SendSubmission(transactionId: handoff.transaction.transactionID, state: .checkTxAccepted)

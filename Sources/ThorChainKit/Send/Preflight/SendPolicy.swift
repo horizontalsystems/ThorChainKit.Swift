@@ -33,8 +33,9 @@ struct SendPolicy: Equatable, Sendable {
     /// chose the amount, and a second read moments later disagrees with the screen —
     /// which is how a send the wallet had shown as affordable failed after Face ID. The
     /// chain rejects a send it cannot cover, and the Android kit relies on exactly that.
-    func resolve(amount: SendAmount) throws -> BigUInt {
-        guard let exact = amount.exactAmount, exact > 0 else { throw SendError.invalidAmount }
+    /// Zero is refused except for an UNBOND deposit, whose amount travels in the memo.
+    func resolve(amount: SendAmount, allowingZero: Bool = false) throws -> BigUInt {
+        guard let exact = amount.exactAmount, exact > 0 || allowingZero else { throw SendError.invalidAmount }
         return exact
     }
 }

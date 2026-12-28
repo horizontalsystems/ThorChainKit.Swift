@@ -49,7 +49,12 @@ public extension Kit {
     }
 
     func send(quote: SendQuote, signer: any ISigner) async throws -> SendSubmission {
-        try await transactionSender.send(quote: quote, signer: signer)
+        let submission = try await transactionSender.send(quote: quote, signer: signer)
+        // Accepted or unknown, the bond may be on its way: the next syncs read the node.
+        if quote.recipient == nil, let memo = BondMemo.parse(quote.memo), memo.kind == .bond {
+            bondManager?.track(nodeAddress: memo.nodeAddress)
+        }
+        return submission
     }
 
     func retryBroadcast(transactionId: TransactionID, acceptingNativeFee: BigUInt? = nil) async throws -> SendSubmission {

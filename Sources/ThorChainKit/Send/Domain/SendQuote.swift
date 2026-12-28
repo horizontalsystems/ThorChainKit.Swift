@@ -84,7 +84,7 @@ public struct SendQuote: Sendable, CustomDebugStringConvertible, CustomReflectab
         let amountValue = BigUInt(amountMagnitude)
         let feeValue = BigUInt(nativeFeeMagnitude)
         let totalDebitValue = BigUInt(totalDebitMagnitude)
-        return Self.isCanonicalMagnitude(amountMagnitude, value: amountValue, allowingZero: false)
+        return Self.isCanonicalMagnitude(amountMagnitude, value: amountValue, allowingZero: snapshot.preflightContext?.allowsZeroAmount ?? false)
             && Self.isCanonicalMagnitude(nativeFeeMagnitude, value: feeValue, allowingZero: true)
             && Self.isCanonicalMagnitude(totalDebitMagnitude, value: totalDebitValue, allowingZero: false)
             && amountValue + feeValue == totalDebitValue

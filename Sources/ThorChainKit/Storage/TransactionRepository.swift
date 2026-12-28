@@ -48,6 +48,17 @@ final class TransactionRepository: @unchecked Sendable {
         }
     }
 
+    /// The one with this id, unlike `transactions(hash:)`, which lists what comes after it.
+    func transaction(transactionID: TransactionID) throws -> Transaction? {
+        try storage.read { db in
+            try Row.fetchOne(
+                db,
+                sql: "SELECT tx_hash, block_height, timestamp, type, status, memo, incoming, outgoing, fee FROM transactions WHERE persistence_namespace = ? AND tx_hash = ?",
+                arguments: [persistenceNamespace, transactionID.hash]
+            ).map(Self.transaction)
+        }
+    }
+
     func pendingTransactions() throws -> [Transaction] {
         try storage.read { db in
             try Row.fetchAll(

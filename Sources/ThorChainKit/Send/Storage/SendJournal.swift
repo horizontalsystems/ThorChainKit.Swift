@@ -103,8 +103,12 @@ final class SendJournal: @unchecked Sendable {
 
     func record(for transactionID: TransactionID) throws -> SendJournalRecord? {
         try storage.read { db in
-            try row(for: transactionID, db: db).map(makeRecord)
+            try record(for: transactionID, in: db)
         }
+    }
+
+    func record(for transactionID: TransactionID, in db: Database) throws -> SendJournalRecord? {
+        try row(for: transactionID, db: db).map(makeRecord)
     }
 
     func normalizeBroadcastingToUnknown() throws -> Int {

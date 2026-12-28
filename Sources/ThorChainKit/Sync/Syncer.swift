@@ -9,6 +9,8 @@ final class Syncer: @unchecked Sendable {
     private let accountInfoManager: AccountInfoManager
     private let storage: SyncerStorage
     private let transactionSyncer: TransactionSyncer?
+    // Nil on networks without node bonding.
+    private let bondManager: BondManager?
     private let schedule: SyncSchedule
     private let publishing = StatePublishing()
 
@@ -17,6 +19,7 @@ final class Syncer: @unchecked Sendable {
     private var loopTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
     private var refreshInFlight = false
+    private var bondTask: Task<Void, Never>?
 
     init(
         accountInfoManager: AccountInfoManager,
@@ -24,6 +27,7 @@ final class Syncer: @unchecked Sendable {
         storage: SyncerStorage,
         address: Address,
         transactionSyncer: TransactionSyncer? = nil,
+        bondManager: BondManager? = nil,
         schedule: SyncSchedule = .default,
         dispatcher: DispatchQueue = DispatchQueue(label: "io.horizontalsystems.thorchain-kit.syncer")
     ) {
@@ -32,6 +36,7 @@ final class Syncer: @unchecked Sendable {
         self.storage = storage
         self.address = address
         self.transactionSyncer = transactionSyncer
+        self.bondManager = bondManager
         self.schedule = schedule
         self.dispatcher = dispatcher
         dispatcher.setSpecific(key: dispatcherKey, value: 1)
@@ -83,6 +88,8 @@ final class Syncer: @unchecked Sendable {
             refreshTask?.cancel()
             refreshTask = nil
             refreshInFlight = false
+            bondTask?.cancel()
+            bondTask = nil
             publish(.idle(cached: accountInfoManager.accountState != nil))
             return activeGeneration
         }
@@ -127,8 +134,22 @@ final class Syncer: @unchecked Sendable {
             try accountInfoManager.handle(accountInfo: accountInfo, address: address)
             try storage.save(lastBlockHeight: read.acceptedHeight)
             publish(.synced(accountInfoManager.accountState!))
+            syncBonds(generation: generation)
         } catch {
             publish(.notSynced(.storageUnavailable, cached: accountInfoManager.accountState))
+        }
+    }
+
+    // Apart from the refresh: reading the nodes neither delays the balance state nor changes it.
+    // A tick that finds the last one still running is dropped.
+    private func syncBonds(generation: UInt64) {
+        guard let bondManager, bondTask == nil else { return }
+        bondTask = Task { [weak self] in
+            try? await bondManager.sync()
+            self?.dispatcher.async {
+                guard let self, self.generation == generation else { return }
+                self.bondTask = nil
+            }
         }
     }
 

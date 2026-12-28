@@ -35,6 +35,9 @@ public struct Transaction: Equatable, Sendable {
     public let fee: BigUInt?
 
     public var isPending: Bool { status == "pending" }
+    /// Recorded by the kit when it broadcast the transaction; Midgard has not reported it yet
+    /// (its records always carry the block they were included in).
+    public var isSentLocally: Bool { isPending && blockHeight == 0 }
     /// Midgard currently documents `success` and `refund` as finalized action
     /// statuses. An unknown future status remains visible but never proves that
     /// a locally broadcast transaction can be removed.
@@ -62,6 +65,22 @@ public struct Transaction: Equatable, Sendable {
         self.incoming = incoming
         self.outgoing = outgoing
         self.fee = fee
+    }
+
+    func failed() -> Transaction {
+        Transaction(
+            transactionId: transactionId,
+            blockHeight: blockHeight,
+            timestamp: timestamp,
+            timestampNanoseconds: timestampNanoseconds,
+            type: type,
+            status: "failed",
+            memo: memo,
+            incoming: incoming,
+            outgoing: outgoing,
+            // The fee was charged whether or not the transaction was accepted.
+            fee: fee
+        )
     }
 }
 

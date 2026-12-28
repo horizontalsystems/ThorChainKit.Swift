@@ -12,13 +12,15 @@ public final class Kit {
     private let transactionManager: TransactionManager?
     private let transactionSyncer: TransactionSyncer?
     let preflight: SendPreflightCoordinator?
+    let bondManager: BondManager?
+    let nodeInfoProvider: (any INodeInfoProvider)?
     private let accountInfoManager: AccountInfoManager
     private var pendingCancellables = Set<AnyCancellable>()
     private let lifecycleLock = NSLock()
     private var activeGeneration: UInt64?
     let persistenceNamespace: String
 
-    init(address: Address, syncer: Syncer, accountInfoManager: AccountInfoManager, transactionSender: TransactionSender, pendingTransactionManager: PendingTransactionManager?, transactionManager: TransactionManager? = nil, transactionSyncer: TransactionSyncer? = nil, preflight: SendPreflightCoordinator?, persistenceNamespace: String) {
+    init(address: Address, syncer: Syncer, accountInfoManager: AccountInfoManager, transactionSender: TransactionSender, pendingTransactionManager: PendingTransactionManager?, transactionManager: TransactionManager? = nil, transactionSyncer: TransactionSyncer? = nil, preflight: SendPreflightCoordinator?, persistenceNamespace: String, bondManager: BondManager? = nil, nodeInfoProvider: (any INodeInfoProvider)? = nil) {
         self.address = address
         network = address.network
         self.syncer = syncer
@@ -29,6 +31,8 @@ public final class Kit {
         self.transactionSyncer = transactionSyncer
         self.preflight = preflight
         self.persistenceNamespace = persistenceNamespace
+        self.bondManager = bondManager
+        self.nodeInfoProvider = nodeInfoProvider
         // The journal stays internal: Cosmos broadcast leaves an unresolved window, so a
         // local record is needed. It is not a second public transaction type — unconfirmed
         // sends reach the app through TransactionManager as ordinary pending transactions,
@@ -82,6 +86,13 @@ public final class Kit {
         transactionManager?.transactions(hash: hash, descending: descending, limit: limit) ?? []
     }
 
+    /// The newest transactions of the history. Unlike `transactions(hash:descending:limit:)` it
+    /// throws when the history cannot be read, for a caller that must not take that for "none".
+    public func latestTransactions(limit: Int) throws -> [Transaction] {
+        guard let transactionManager else { throw SendError.storageUnavailable }
+        return try transactionManager.latestTransactions(limit: limit)
+    }
+
     public func start() {
         let generation = syncer.start()
         lifecycleLock.lock()
@@ -107,6 +118,7 @@ public final class Kit {
     }
 
     public func refresh() {
+        bondManager?.requestDiscovery()
         syncer.refresh()
     }
 
