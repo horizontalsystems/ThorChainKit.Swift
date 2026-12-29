@@ -11,11 +11,11 @@ let package = Package(
         .package(url: "https://github.com/attaswift/BigInt.git", from: "5.0.0"),
         .package(
             url: "https://github.com/horizontalsystems/HsCryptoKit.Swift.git",
-            exact: "1.3.2"
+            "1.4.0" ..< "2.0.0"
         ),
         .package(
             url: "https://github.com/horizontalsystems/HdWalletKit.Swift.git",
-            exact: "1.3.2"
+            "1.4.0" ..< "2.0.0"
         ),
         .package(
             url: "https://github.com/GigaBitcoin/secp256k1.swift.git",

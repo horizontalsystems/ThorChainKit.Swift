@@ -1,5 +1,5 @@
 {
-  "originHash" : "1613d03362be7a8f6fe472e063cfcf489f20e43e19231ca43de8a79b594166d2",
+  "originHash" : "b43e098c722742a36f62dbf789379a66a693a0d42946536e9e6a2354eb5b4cbb",
   "pins" : [
     {
       "identity" : "bigint",
@@ -24,8 +24,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/horizontalsystems/HdWalletKit.Swift.git",
       "state" : {
-        "revision" : "f01afdc9a3c444261b0ad0c1cad14cc09257e2cb",
-        "version" : "1.3.2"
+        "revision" : "6d5509d8c7896437aa4a9670a21b36e73df7efbb",
+        "version" : "1.4.0"
       }
     },
     {
@@ -33,8 +33,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/horizontalsystems/HsCryptoKit.Swift.git",
       "state" : {
-        "revision" : "7c11ad0e690cbb178a70f3b9d1116d0a37a51a41",
-        "version" : "1.3.2"
+        "revision" : "ab7b0c5151d312600dc67a1785a3bc172fcebbf7",
+        "version" : "1.4.0"
       }
     },
     {
